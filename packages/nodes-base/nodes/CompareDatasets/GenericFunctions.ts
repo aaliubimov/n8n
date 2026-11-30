@@ -1,6 +1,7 @@
 import cloneDeep from 'lodash/cloneDeep';
 import difference from 'lodash/difference';
 import get from 'lodash/get';
+import has from 'lodash/has';
 import intersection from 'lodash/intersection';
 import isEmpty from 'lodash/isEmpty';
 import omit from 'lodash/omit';
@@ -33,18 +34,12 @@ const processNullishValueFunction = (version: number) => {
 };
 
 // A skip field can remove a top-level literal key, not a path into the key.
-// The ordered cleanup consumes each literal once. Return the skip fields whose
-// exclusion reaches a scalar value at `key`.
-function getScalarPathSkipFields(
-	json: IDataObject,
-	value: unknown,
-	skipFields: string[],
-	key: string,
-): Set<string> {
+// The ordered cleanup consumes each literal once. Resolve each exclusion on
+// one side so a later spelling of a consumed literal becomes a path.
+function resolveSkipPaths(json: IDataObject, skipFields: string[]): string[][] {
 	const consumedLiterals = new Set<string>();
-	const fields = new Set<string>();
 
-	skipFields.forEach((field) => {
+	return skipFields.map((field) => {
 		const isLiteral =
 			!consumedLiterals.has(field) && Object.prototype.hasOwnProperty.call(json, field);
 		const path = isLiteral ? [field] : toPath(field);
@@ -59,8 +54,158 @@ function getScalarPathSkipFields(
 			}
 		}
 
+		return path;
+	});
+}
+
+type SideSkipStep = {
+	field: string;
+	path: string[] | undefined;
+};
+
+const isSamePath = (a: string[], b: string[]) =>
+	a.length === b.length && a.every((segment, index) => segment === b[index]);
+
+const isProperPrefix = (prefix: string[], path: string[]) =>
+	prefix.length < path.length && prefix.every((segment, index) => segment === path[index]);
+
+const hasAncestorCapture = (captured: Map<string, string[]>, path: string[]) => {
+	for (const capturedPath of captured.values()) {
+		if (isProperPrefix(capturedPath, path)) return true;
+	}
+
+	return false;
+};
+
+const isCoveredByCapture = (captured: Map<string, string[]>, path: string[]) => {
+	for (const capturedPath of captured.values()) {
+		if (isSamePath(capturedPath, path) || isProperPrefix(capturedPath, path)) return true;
+	}
+
+	return false;
+};
+
+// Lodash `has` returns true for an unset index inside the array length.
+// Check the own property on an array parent to detect a removed element.
+const hasOwnPath = (value: unknown, path: string[]): boolean => {
+	if (!has(value, path)) return false;
+
+	const parent = path.length === 1 ? value : get(value, path.slice(0, -1));
+	if (Array.isArray(parent)) {
+		return Object.prototype.hasOwnProperty.call(parent, path[path.length - 1]);
+	}
+
+	return true;
+};
+
+// Copy only the containers along `path` so a repeated exclusion tracks its own
+// removal without cloning unrelated fields.
+function clonePathSpine(value: unknown, path: string[], depth = 0): unknown {
+	if (depth >= path.length || value === null || typeof value !== 'object') {
+		return value;
+	}
+
+	const segment = path[depth];
+	let copy: object;
+	if (Array.isArray(value)) {
+		const arrayCopy: unknown[] = [];
+		arrayCopy.length = value.length;
+		copy = arrayCopy;
+	} else {
+		copy = {};
+	}
+
+	if (
+		(!Array.isArray(value) || segment !== 'length') &&
+		Object.prototype.hasOwnProperty.call(value, segment)
+	) {
+		Object.defineProperty(copy, segment, {
+			value: clonePathSpine(get(value, [segment]), path, depth + 1),
+			writable: true,
+			enumerable: true,
+			configurable: true,
+		});
+	}
+
+	return copy;
+}
+
+// Check a single exclusion on the pre-removal side copy. Give a repeated
+// spelling a spine copy along its path so it removes only its own capture.
+// Another spelling of the same path or a captured parent keeps the value in
+// Skipped.
+function applyOneSidedSkips(
+	originalSide: IDataObject[string],
+	workingSide: IDataObject[string],
+	steps: SideSkipStep[],
+): IDataObject {
+	const sideSkipped: IDataObject = {};
+	if (workingSide === null || typeof workingSide !== 'object') {
+		return sideSkipped;
+	}
+
+	const fieldCounts = new Map<string, number>();
+	for (const { field, path } of steps) {
+		if (path !== undefined) {
+			fieldCounts.set(field, (fieldCounts.get(field) ?? 0) + 1);
+		}
+	}
+
+	const fieldInputs = new Map<string, unknown>();
+	const captured = new Map<string, string[]>();
+
+	for (const { field, path } of steps) {
+		if (path === undefined) continue;
+
+		let hasPath: boolean;
+		if ((fieldCounts.get(field) ?? 0) > 1) {
+			if (!fieldInputs.has(field)) {
+				fieldInputs.set(field, clonePathSpine(originalSide, path));
+			}
+			const fieldInput = fieldInputs.get(field);
+			hasPath = hasOwnPath(fieldInput, path);
+			if (hasPath) {
+				unset(fieldInput, path);
+			}
+		} else {
+			hasPath = hasOwnPath(originalSide, path);
+		}
+
+		if (hasPath) {
+			if (!isCoveredByCapture(captured, path)) {
+				set(sideSkipped, path, cloneDeep(get(originalSide, path)));
+			}
+			captured.set(field, path);
+		} else if (captured.has(field)) {
+			captured.delete(field);
+			if (!isCoveredByCapture(captured, path)) {
+				unset(sideSkipped, path);
+				for (const otherPath of captured.values()) {
+					if (isProperPrefix(path, otherPath) && !hasAncestorCapture(captured, otherPath)) {
+						set(sideSkipped, otherPath, cloneDeep(get(originalSide, otherPath)));
+					}
+				}
+			}
+		}
+
+		unset(workingSide, path);
+	}
+
+	return sideSkipped;
+}
+
+// Return the skip fields whose exclusion reaches a scalar value at `key`.
+function getScalarPathSkipFields(
+	json: IDataObject,
+	value: unknown,
+	skipFields: string[],
+	key: string,
+): Set<string> {
+	const fields = new Set<string>();
+
+	resolveSkipPaths(json, skipFields).forEach((path, index) => {
 		if (path.length > 1 && path[0] === key && typeof value !== 'object') {
-			fields.add(field);
+			fields.add(skipFields[index]);
 		}
 	});
 
@@ -174,6 +319,67 @@ function compareItems(
 								{ level: 'warning' },
 							);
 						}
+					}
+
+					// Version 2.3 fuzzy comparison can report a one-sided key whose skip
+					// path sits beside a literal key with the same spelling, or beside an
+					// exclusion that only shares a text prefix with the key. Resolve each
+					// exclusion on each side against the ordered record state, and apply
+					// only paths whose resolved parent is `key`.
+					const oneSidedNestedPaths =
+						(options.nodeVersion as number) === 2.3 &&
+						options.fuzzyCompare === true &&
+						skippedFieldsWithDotNotation.length > 0 &&
+						Object.prototype.hasOwnProperty.call(item1.json, key) !==
+							Object.prototype.hasOwnProperty.call(item2.json, key);
+
+					if (oneSidedNestedPaths) {
+						const firstPaths = resolveSkipPaths(item1.json, skipFields);
+						const secondPaths = resolveSkipPaths(item2.json, skipFields);
+						const dotNotationFields = new Set(skippedFieldsWithDotNotation);
+						const selectedFields = skipFields
+							.map((field, index) => ({ field, index }))
+							.filter(({ field }) => dotNotationFields.has(field));
+						const relativePaths = selectedFields.map(({ field, index }) => {
+							const first = firstPaths[index];
+							const second = secondPaths[index];
+							return {
+								field,
+								first: first.length > 1 && first[0] === key ? first.slice(1) : undefined,
+								second: second.length > 1 && second[0] === key ? second.slice(1) : undefined,
+							};
+						});
+						// Keep one pre-removal copy per side so sparse arrays match the
+						// deep-cloned input without cloning per exclusion.
+						const firstOriginal = input1;
+						const secondOriginal = input2;
+						const hasSkippedPath = relativePaths.some(
+							({ first, second }) =>
+								(first !== undefined && hasOwnPath(firstOriginal, first)) ||
+								(second !== undefined && hasOwnPath(secondOriginal, second)),
+						);
+
+						if (hasSkippedPath) {
+							input1 = cloneDeep(firstOriginal);
+							input2 = cloneDeep(secondOriginal);
+							const firstSkipped = applyOneSidedSkips(
+								firstOriginal,
+								input1,
+								relativePaths.map(({ field, first }) => ({ field, path: first })),
+							);
+							const secondSkipped = applyOneSidedSkips(
+								secondOriginal,
+								input2,
+								relativePaths.map(({ field, second }) => ({ field, path: second })),
+							);
+
+							skipped[key] = {
+								[firstInputName]: firstSkipped,
+								[secondInputName]: secondSkipped,
+							};
+						}
+
+						skippedFieldsWithDotNotation = [];
 					}
 
 					if (skipped[key] === undefined && skippedFieldsWithDotNotation.length) {
