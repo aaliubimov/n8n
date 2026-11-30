@@ -5,6 +5,7 @@ import intersection from 'lodash/intersection';
 import isEmpty from 'lodash/isEmpty';
 import omit from 'lodash/omit';
 import set from 'lodash/set';
+import toPath from 'lodash/toPath';
 import union from 'lodash/union';
 import unset from 'lodash/unset';
 import type { IDataObject, INodeExecutionData } from 'n8n-workflow';
@@ -30,6 +31,41 @@ const processNullishValueFunction = (version: number) => {
 	}
 	return <T>(value: T) => value || null;
 };
+
+// A skip field can remove a top-level literal key, not a path into the key.
+// The ordered cleanup consumes each literal once. Return the skip fields whose
+// exclusion reaches a scalar value at `key`.
+function getScalarPathSkipFields(
+	json: IDataObject,
+	value: unknown,
+	skipFields: string[],
+	key: string,
+): Set<string> {
+	const consumedLiterals = new Set<string>();
+	const fields = new Set<string>();
+
+	skipFields.forEach((field) => {
+		const isLiteral =
+			!consumedLiterals.has(field) && Object.prototype.hasOwnProperty.call(json, field);
+		const path = isLiteral ? [field] : toPath(field);
+
+		if (path.length === 1) {
+			const [literalKey] = path;
+			if (
+				!consumedLiterals.has(literalKey) &&
+				Object.prototype.hasOwnProperty.call(json, literalKey)
+			) {
+				consumedLiterals.add(literalKey);
+			}
+		}
+
+		if (path.length > 1 && path[0] === key && typeof value !== 'object') {
+			fields.add(field);
+		}
+	});
+
+	return fields;
+}
 
 function compareItems(
 	item1: INodeExecutionData,
@@ -92,7 +128,7 @@ function compareItems(
 					!options.disableDotNotation &&
 					!skipFields.some((field) => field === key)
 				) {
-					const skippedFieldsWithDotNotation = skipFields.filter(
+					let skippedFieldsWithDotNotation = skipFields.filter(
 						(field) => field.startsWith(key) && field.includes('.'),
 					);
 
@@ -103,10 +139,41 @@ function compareItems(
 						skippedFieldsWithDotNotation.length &&
 						(typeof input1 !== 'object' || typeof input2 !== 'object')
 					) {
-						throw new UserError(
-							`The field \'${key}\' in item ${i} is not an object. It is not possible to use dot notation.`,
-							{ level: 'warning' },
-						);
+						// Version 2.3 fuzzy comparison can reach this check with a skip
+						// field that only shares a text prefix with a one-sided key, or
+						// that a side owns as a literal key. Such a field is not a child
+						// of the key, so it must not raise the scalar-parent error.
+						if (
+							(options.nodeVersion as number) === 2.3 &&
+							options.fuzzyCompare &&
+							Object.prototype.hasOwnProperty.call(item1.json, key) !==
+								Object.prototype.hasOwnProperty.call(item2.json, key)
+						) {
+							const keyIsInInput1 = Object.prototype.hasOwnProperty.call(item1.json, key);
+							const scalarOwnerValue = keyIsInInput1 ? input1 : input2;
+
+							// Only the key owner can hold the scalar. Track its literal
+							// ownership through the ordered exclusions.
+							if (typeof scalarOwnerValue !== 'object') {
+								const scalarPathFields = getScalarPathSkipFields(
+									keyIsInInput1 ? item1.json : item2.json,
+									scalarOwnerValue,
+									skipFields,
+									key,
+								);
+
+								skippedFieldsWithDotNotation = skippedFieldsWithDotNotation.filter((field) =>
+									scalarPathFields.has(field),
+								);
+							}
+						}
+
+						if (skippedFieldsWithDotNotation.length) {
+							throw new UserError(
+								`The field \'${key}\' in item ${i} is not an object. It is not possible to use dot notation.`,
+								{ level: 'warning' },
+							);
+						}
 					}
 
 					if (skipped[key] === undefined && skippedFieldsWithDotNotation.length) {
@@ -339,7 +406,14 @@ export function findMatches(
 
 			let isItemsEqual = true;
 			if (options.fuzzyCompare) {
-				for (const key of Object.keys(entryFromInput1)) {
+				// Version 2.3 compares every field from both inputs so that a field
+				// present in only one input is treated the same in both input orders.
+				// Every other version keeps its published routing.
+				const keysToCompare =
+					(options.nodeVersion as number) === 2.3
+						? union(Object.keys(entryFromInput1), Object.keys(entryFromInput2))
+						: Object.keys(entryFromInput1);
+				for (const key of keysToCompare) {
 					if (!isEntriesEqual(entryFromInput1[key], entryFromInput2[key])) {
 						isItemsEqual = false;
 						break;

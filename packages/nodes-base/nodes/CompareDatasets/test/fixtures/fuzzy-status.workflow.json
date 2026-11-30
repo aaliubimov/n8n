@@ -1,0 +1,95 @@
+{
+	"name": "Compare one-sided status with fuzzy matching",
+	"nodes": [
+		{
+			"id": "trigger",
+			"name": "Manual Trigger",
+			"type": "n8n-nodes-base.manualTrigger",
+			"typeVersion": 1,
+			"position": [0, 100],
+			"parameters": {}
+		},
+		{
+			"id": "input-a",
+			"name": "Input A",
+			"type": "n8n-nodes-testing.testData",
+			"typeVersion": 1,
+			"position": [200, 0],
+			"parameters": { "data": "={{ $json.inputA }}" }
+		},
+		{
+			"id": "input-b",
+			"name": "Input B",
+			"type": "n8n-nodes-testing.testData",
+			"typeVersion": 1,
+			"position": [200, 200],
+			"parameters": { "data": "={{ $json.inputB }}" }
+		},
+		{
+			"id": "compare",
+			"name": "Compare Datasets",
+			"type": "n8n-nodes-base.compareDatasets",
+			"typeVersion": 2.3,
+			"position": [400, 100],
+			"parameters": {
+				"mergeByFields": { "values": [{ "field1": "id", "field2": "id" }] },
+				"fuzzyCompare": true,
+				"resolve": "includeBoth",
+				"options": {}
+			}
+		},
+		{
+			"id": "a-only",
+			"name": "A only",
+			"type": "n8n-nodes-base.noOp",
+			"typeVersion": 1,
+			"position": [600, 0],
+			"parameters": {}
+		},
+		{
+			"id": "same",
+			"name": "Same",
+			"type": "n8n-nodes-base.noOp",
+			"typeVersion": 1,
+			"position": [600, 100],
+			"parameters": {}
+		},
+		{
+			"id": "different",
+			"name": "Different",
+			"type": "n8n-nodes-base.noOp",
+			"typeVersion": 1,
+			"position": [600, 200],
+			"parameters": {}
+		},
+		{
+			"id": "b-only",
+			"name": "B only",
+			"type": "n8n-nodes-base.noOp",
+			"typeVersion": 1,
+			"position": [600, 300],
+			"parameters": {}
+		}
+	],
+	"connections": {
+		"Manual Trigger": {
+			"main": [
+				[
+					{ "node": "Input A", "type": "main", "index": 0 },
+					{ "node": "Input B", "type": "main", "index": 0 }
+				]
+			]
+		},
+		"Input A": { "main": [[{ "node": "Compare Datasets", "type": "main", "index": 0 }]] },
+		"Input B": { "main": [[{ "node": "Compare Datasets", "type": "main", "index": 1 }]] },
+		"Compare Datasets": {
+			"main": [
+				[{ "node": "A only", "type": "main", "index": 0 }],
+				[{ "node": "Same", "type": "main", "index": 0 }],
+				[{ "node": "Different", "type": "main", "index": 0 }],
+				[{ "node": "B only", "type": "main", "index": 0 }]
+			]
+		}
+	},
+	"settings": { "executionOrder": "v1" }
+}
