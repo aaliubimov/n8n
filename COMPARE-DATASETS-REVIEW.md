@@ -4,7 +4,7 @@ Both comparisons follow branch names. GitHub calculates the file changes from th
 
 | Change | Compare | Scope at verification |
 |---|---|---|
-| Route a fuzzy match with a one-sided non-empty field to Different in either input order | [Fork master → fuzzy-order branch](https://github.com/aaliubimov/n8n/compare/master...codex/compare-datasets-fuzzy-order) | One commit, three files, +220/−7 |
+| Route a fuzzy match with a one-sided non-empty field to Different in either input order ([n8n issue #45637](https://github.com/n8n-io/n8n/issues/45637)) | [Fork master → fuzzy-order branch](https://github.com/aaliubimov/n8n/compare/master...codex/compare-datasets-fuzzy-order) | One commit, three files, +220/−7 |
 | Report nested fields selected by `skipFields` on the owning input | [Fuzzy-order branch → nested-exclusions branch](https://github.com/aaliubimov/n8n/compare/codex/compare-datasets-fuzzy-order...codex/compare-datasets-nested-exclusions) | One additional commit, two files, +498/−11 |
 
 The first branch is `codex/compare-datasets-fuzzy-order`. The second, `codex/compare-datasets-nested-exclusions`, starts at the tip of the first. Comparing the second branch directly with master includes both changes. Once the routing fix is merged upstream, rebase the second change on the updated master before submitting it separately.
